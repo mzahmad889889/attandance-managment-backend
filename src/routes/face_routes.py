@@ -27,12 +27,44 @@ _use_insightface = False
 _load_lock = threading.Lock()
 _infer_lock = threading.Lock()
 
-def _get_engine():
+# A kiosk in Live Mode posted a frame every few seconds whether or not the last one had
+# finished, and each waiting frame parked a server thread on these locks with no limit.
+# Once the few threads were all parked, every other request - logins included - queued
+# behind them and the API went silent. Waits are now bounded, and a frame that cannot get
+# the engine promptly is turned away with a retryable status instead of holding a thread.
+RECOGNIZE_WAIT_SECONDS = float(os.environ.get('FACE_BUSY_WAIT', '2'))
+REGISTER_WAIT_SECONDS = float(os.environ.get('FACE_REGISTER_WAIT', '15'))
+
+
+class EngineBusy(Exception):
+    """Another frame held the engine for longer than the caller was willing to wait."""
+
+
+class EngineLoading(Exception):
+    """The model is still loading, as it is for a minute or so after the server starts."""
+
+
+def _busy_response(message, loading=False):
+    """429 while another frame is processed, 503 while loading; both are safe to retry."""
+    resp = jsonify({'error': message, 'match': False, 'busy': not loading, 'loading': loading})
+    resp.status_code = 503 if loading else 429
+    resp.headers['Retry-After'] = '5' if loading else '2'
+    return resp
+
+
+def _get_engine(wait=True):
+    """Return (engine, use_insightface), loading the model on first use.
+
+    With wait=False, a load already under way in another thread raises EngineLoading
+    rather than parking this thread until the model is ready.
+    """
     global _face_engine, _use_insightface
     if _face_engine is not None:
         return _face_engine, _use_insightface
 
-    with _load_lock:
+    if not _load_lock.acquire(blocking=wait):
+        raise EngineLoading()
+    try:
         if _face_engine is not None:
             return _face_engine, _use_insightface
 
@@ -57,6 +89,8 @@ def _get_engine():
         except Exception as e:
             print(f"[FACE] DeepFace also failed ({e}). Face recognition unavailable.")
             return None, False
+    finally:
+        _load_lock.release()
 
 
 def warm_engine():
@@ -77,15 +111,23 @@ def _b64_to_np(b64_str):
     return img
 
 
-def _extract_embedding(img_np):
-    """Extract embedding from numpy image, return list of floats or None."""
-    engine, use_insight = _get_engine()
+def _extract_embedding(img_np, wait_seconds=RECOGNIZE_WAIT_SECONDS):
+    """Extract embedding from numpy image, return list of floats or None.
+
+    Raises EngineBusy if the engine stays occupied for more than wait_seconds, and
+    EngineLoading if the model is still being loaded.
+    """
+    engine, use_insight = _get_engine(wait=False)
     if engine is None:
         return None
 
     if use_insight:
-        with _infer_lock:
+        if not _infer_lock.acquire(timeout=wait_seconds):
+            raise EngineBusy()
+        try:
             faces = engine.get(img_np)
+        finally:
+            _infer_lock.release()
         if not faces:
             return None
         return faces[0].embedding.tolist()
@@ -132,7 +174,10 @@ def register_face():
     if not worker:
         return jsonify({'error': 'Worker not found'}), 404
 
-    engine, _ = _get_engine()
+    try:
+        engine, _ = _get_engine(wait=False)
+    except EngineLoading:
+        return _busy_response('Face recognition is still starting up. Please try again in a minute.', loading=True)
     if engine is None:
         return jsonify({'error': 'Face recognition engine not available'}), 503
 
@@ -141,12 +186,16 @@ def register_face():
     for i, frame in enumerate(frames):
         try:
             img_np = _b64_to_np(frame)
-            emb = _extract_embedding(img_np)
+            emb = _extract_embedding(img_np, wait_seconds=REGISTER_WAIT_SECONDS)
             if emb:
                 embeddings.append(emb)
                 print(f"[FACE] Frame {i+1} embedding extracted")
             else:
                 print(f"[FACE] Frame {i+1} NO face detected")
+        except EngineLoading:
+            return _busy_response('Face recognition is still starting up. Please try again in a minute.', loading=True)
+        except EngineBusy:
+            return _busy_response('The scanner is busy with a check-in. Please try saving again.')
         except Exception as ex:
             print(f"[FACE] Frame {i+1} error: {ex}")
 
@@ -192,7 +241,10 @@ def recognize():
     if not frame_b64:
         return jsonify({'error': 'frame required'}), 400
 
-    engine, _ = _get_engine()
+    try:
+        engine, _ = _get_engine(wait=False)
+    except EngineLoading:
+        return _busy_response('Face recognition is still starting up. Please try again in a minute.', loading=True)
     if engine is None:
         return jsonify({'error': 'Face recognition engine not available'}), 503
 
@@ -200,6 +252,10 @@ def recognize():
     try:
         img_np = _b64_to_np(frame_b64)
         query_emb = _extract_embedding(img_np)
+    except EngineLoading:
+        return _busy_response('Face recognition is still starting up. Please try again in a minute.', loading=True)
+    except EngineBusy:
+        return _busy_response('The scanner is busy with another face. Please try again.')
     except Exception as ex:
         return jsonify({'error': f'Could not process frame: {str(ex)}'}), 422
 
@@ -301,8 +357,15 @@ def recognize():
 
 @face_bp.route('/status', methods=['GET'])
 def status():
-    engine, use_insight = _get_engine()
+    # Never wait on a load in progress: the check-in page calls this when it opens, and a
+    # status call blocked on the model is one more parked thread.
+    try:
+        engine, use_insight = _get_engine(wait=False)
+    except EngineLoading:
+        return jsonify({'available': False, 'loading': True, 'engine': 'loading'}), 200
     return jsonify({
         'available': engine is not None,
+        'loading': False,
+        'busy': _infer_lock.locked(),
         'engine': 'insightface' if use_insight else ('deepface' if engine else 'none'),
     }), 200
