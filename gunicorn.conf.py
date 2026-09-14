@@ -7,7 +7,12 @@ process count low (each process holds its own copy of the face model, so process
 what cost memory) while letting several requests progress at once.
 """
 import os
+import sys
 import threading
+
+# gunicorn runs this file by path; make its directory importable for gunicorn_guard.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gunicorn_guard  # noqa: E402
 
 bind = '0.0.0.0:5000'
 workers = int(os.environ.get('WEB_CONCURRENCY', '1'))
@@ -26,6 +31,19 @@ keepalive = 5
 accesslog = '-'
 access_log_format = '%(h)s "%(r)s" %(s)s %(b)s %(M)sms'
 errorlog = '-'
+
+# Stop a client that goes silent mid-request from holding a thread forever, and keep the
+# watchdog's probes out of the access log. Both must happen here, before workers fork.
+gunicorn_guard.install_read_timeout()
+gunicorn_guard.hide_probe_from_access_log()
+
+
+def when_ready(server):
+    """Start the watchdog once the master is listening."""
+    if not gunicorn_guard.read_timeout_installed():
+        server.log.warning('Read timeout NOT installed (gunicorn internals changed); '
+                           'clients that stall mid-request can freeze the API again')
+    gunicorn_guard.start_watchdog(server, port=int(bind.rsplit(':', 1)[1]))
 
 
 def post_worker_init(worker):

@@ -8,7 +8,8 @@ PyMySQL
 bcrypt
 Werkzeug
 python-dotenv
-gunicorn
+# Pinned: gunicorn_guard.py hooks gthread internals and was tested against this version
+gunicorn==26.2.0
 cryptography
 
 # Face recognition (InsightFace on CPU)
