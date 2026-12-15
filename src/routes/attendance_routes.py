@@ -1,20 +1,28 @@
-from flask import Blueprint, request, jsonify, send_file
+from flask import Blueprint, request, jsonify, send_file, current_app
 from flask_jwt_extended import jwt_required
 from src.extention import db
-from src.models.attendance_model import AttendanceRecord
+from src.models.attendance_model import AttendanceRecord, daily_totals, sum_hours
 from src.models.worker_model import Worker
+from src.auth_helpers import admin_required, current_user
 from sqlalchemy import or_
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from src.apptime import now as app_now, today as app_today
+import os
 
 attendance_bp = Blueprint('attendance', __name__)
+
+# A session open longer than this is probably a forgotten check-out.
+LONG_SESSION_HOURS = float(os.environ.get('LONG_SESSION_HOURS', '16'))
+# How far back the dashboard looks for finished sessions that ran too long.
+REVIEW_LOOKBACK_DAYS = int(os.environ.get('REVIEW_LOOKBACK_DAYS', '7'))
+MAX_PER_PAGE = 200
 
 
 @attendance_bp.route('/', methods=['GET'])
 @jwt_required()
 def list_attendance():
     page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 50, type=int)
+    per_page = min(max(request.args.get('per_page', 50, type=int), 1), MAX_PER_PAGE)
     date_str = request.args.get('date')
     date_from_str = request.args.get('date_from')
     date_to_str = request.args.get('date_to')
@@ -55,10 +63,30 @@ def list_attendance():
         q = q.filter(Worker.name.ilike(f'%{search}%') | Worker.worker_code.ilike(f'%{search}%'))
 
     total = q.count()
-    records = q.order_by(AttendanceRecord.checkin_time.desc()).paginate(page=page, per_page=per_page, error_out=False)
+    records = q.order_by(AttendanceRecord.date.desc(), AttendanceRecord.checkin_time.desc()).paginate(
+        page=page, per_page=per_page, error_out=False)
+
+    # Each row also shows the worker's whole working time for that day, across all of the
+    # day's sessions, not only the ones on this page.
+    items = records.items
+    totals = {}
+    if items:
+        worker_ids = {r.worker_id for r in items}
+        days = {r.date for r in items}
+        same_days = AttendanceRecord.query.filter(
+            AttendanceRecord.worker_id.in_(worker_ids), AttendanceRecord.date.in_(days)).all()
+        totals = daily_totals(same_days)
+
+    rows = []
+    for r in items:
+        d = r.to_dict()
+        t = totals.get((r.worker_id, r.date), {})
+        d['day_total_hours'] = t.get('total_hours', r.total_hours)
+        d['day_sessions'] = t.get('sessions', 1)
+        rows.append(d)
 
     return jsonify({
-        'records': [r.to_dict() for r in records.items],
+        'records': rows,
         'total': total,
         'page': page,
         'pages': records.pages,
@@ -71,19 +99,19 @@ def today_stats():
     today = app_today()
     total_workers = Worker.query.filter_by(is_active=True).count()
     records_today = AttendanceRecord.query.filter_by(date=today).all()
-    present = sum(1 for r in records_today if r.status in ('Present', 'Late'))
-    live_in = sum(1 for r in records_today if r.live_status == 'IN')
-    for record in records_today:
-        if record.checkin_time and (record.checkout_time or record.live_status == 'IN'):
-            record.calculate_hours()
+    present = len({r.worker_id for r in records_today if r.status in ('Present', 'Late')})
+    live_in = AttendanceRecord.query.filter_by(live_status='IN').count()
+    total_hours = sum_hours(records_today)
     overtime = sum(r.overtime_hours or 0 for r in records_today)
 
     return jsonify({
         'total_workers': total_workers,
         'present_today': present,
-        'absent_today': total_workers - present,
+        'absent_today': max(0, total_workers - present),
         'live_in': live_in,
+        'total_hours_today': total_hours,
         'total_overtime_hours': round(overtime, 2),
+        'needs_review': len(_sessions_needing_review()),
         'date': today.isoformat(),
     }), 200
 
@@ -92,8 +120,8 @@ def today_stats():
 @jwt_required()
 def manual_checkin():
     """Manual check-in by worker code."""
-    data = request.get_json()
-    worker_code = data.get('worker_code', '').upper()
+    data = request.get_json(silent=True) or {}
+    worker_code = str(data.get('worker_code') or '').upper()
 
     worker = Worker.query.filter_by(worker_code=worker_code, is_active=True).first()
     if not worker:
@@ -107,23 +135,18 @@ def manual_checkin():
     if record:
         return jsonify({'error': 'Already checked in', 'record': record.to_dict()}), 409
 
-    today = app_today()
-    now = app_now().time()
+    now = app_now()
     record = AttendanceRecord(
         worker_id=worker.id,
-        date=today,
-        shift_type=worker.shift_type,
-        checkin_time=now,
+        date=now.date(),
+        shift_type=None,
+        checkin_time=now.time().replace(microsecond=0),
         live_status='IN',
         status='Present',
     )
     db.session.add(record)
-
     db.session.commit()
-    
-    # Auto-cleanup old records (older than 1 month) on every check-in check
-    cleanup_old_history()
-    
+
     return jsonify({'message': 'Checked in', 'record': record.to_dict(), 'worker': worker.to_dict()}), 200
 
 
@@ -131,8 +154,8 @@ def manual_checkin():
 @jwt_required()
 def manual_checkout():
     """Manual check-out by worker code."""
-    data = request.get_json()
-    worker_code = data.get('worker_code', '').upper()
+    data = request.get_json(silent=True) or {}
+    worker_code = str(data.get('worker_code') or '').upper()
 
     worker = Worker.query.filter_by(worker_code=worker_code, is_active=True).first()
     if not worker:
@@ -144,14 +167,103 @@ def manual_checkout():
     if not record:
         return jsonify({'error': 'Worker not checked in'}), 409
 
-    now = app_now().time()
-    record.checkout_time = now
-    record.checkout_date = today
+    now = app_now()
+    record.checkout_time = now.time().replace(microsecond=0)
+    record.checkout_date = now.date()
     record.live_status = 'OUT'
     record.calculate_hours()
 
     db.session.commit()
     return jsonify({'message': 'Checked out', 'record': record.to_dict(), 'worker': worker.to_dict()}), 200
+
+
+def _sessions_needing_review():
+    """Sessions that look like a forgotten check-out.
+
+    Either still open after LONG_SESSION_HOURS, or already closed but longer than that,
+    which is what happens when the next morning's scan closes yesterday's session.
+    """
+    now = app_now()
+    found = []
+    for r in AttendanceRecord.query.filter_by(live_status='IN').all():
+        start = r.checkin_at()
+        if start and (now - start).total_seconds() > LONG_SESSION_HOURS * 3600:
+            found.append(r)
+
+    since = app_today() - timedelta(days=REVIEW_LOOKBACK_DAYS)
+    closed = AttendanceRecord.query.filter(
+        AttendanceRecord.live_status == 'OUT',
+        AttendanceRecord.date >= since,
+        AttendanceRecord.total_hours > LONG_SESSION_HOURS,
+    ).all()
+    for r in closed:
+        r.calculate_hours()
+        if (r.total_hours or 0) > LONG_SESSION_HOURS:
+            found.append(r)
+    found.sort(key=lambda r: r.checkin_at() or datetime.min)
+    return found
+
+
+@attendance_bp.route('/needs-review', methods=['GET'])
+@jwt_required()
+def needs_review():
+    """Sessions an admin should check, for the dashboard warning."""
+    records = _sessions_needing_review()
+    return jsonify({
+        'threshold_hours': LONG_SESSION_HOURS,
+        'records': [r.to_dict() for r in records],
+    }), 200
+
+
+@attendance_bp.route('/<int:record_id>/correct', methods=['PUT'])
+@admin_required
+def correct_checkout(record_id):
+    """Admin: set the real check-out of a session whose check-out was missed or wrong.
+
+    Expects: { checkout_date: 'YYYY-MM-DD', checkout_time: 'HH:MM' }
+    """
+    record = db.session.get(AttendanceRecord, record_id)
+    if not record:
+        return jsonify({'error': 'Attendance record not found'}), 404
+
+    data = request.get_json(silent=True) or {}
+    try:
+        out_date = date.fromisoformat(str(data.get('checkout_date') or ''))
+        out_time = time.fromisoformat(str(data.get('checkout_time') or ''))
+    except ValueError:
+        return jsonify({'error': 'Enter the check-out date and time.'}), 400
+
+    out_at = datetime.combine(out_date, out_time.replace(second=0, microsecond=0))
+    start = record.checkin_at()
+    if not start:
+        return jsonify({'error': 'This record has no check-in time.'}), 400
+    if out_at <= start:
+        return jsonify({'error': 'Check-out must be after the check-in '
+                                 f'({start.strftime("%Y-%m-%d %H:%M")}).'}), 400
+    if out_at > app_now() + timedelta(minutes=1):
+        return jsonify({'error': 'Check-out cannot be in the future.'}), 400
+
+    old = record.checkout_at()
+    record.checkout_date = out_at.date()
+    record.checkout_time = out_at.time()
+    record.live_status = 'OUT'
+    record.calculate_hours()
+    db.session.commit()
+
+    admin = current_user()
+    current_app.logger.info('[ATTENDANCE] Admin %s corrected record %s check-out: %s -> %s',
+                            admin.id if admin else '?', record.id,
+                            old.isoformat() if old else 'none', out_at.isoformat())
+    return jsonify({'record': record.to_dict()}), 200
+
+
+@attendance_bp.route('/<int:record_id>/checkin-photo', methods=['GET'])
+@jwt_required()
+def checkin_photo(record_id):
+    record = db.session.get(AttendanceRecord, record_id)
+    if not record or not record.checkin_photo or not os.path.isfile(record.checkin_photo):
+        return jsonify({'error': 'No photo'}), 404
+    return send_file(record.checkin_photo, mimetype='image/jpeg', max_age=0)
 
 
 @attendance_bp.route('/live-feed', methods=['GET'])
@@ -168,9 +280,8 @@ def live_feed():
 @jwt_required()
 def monitoring_active():
     """Returns all workers currently 'IN', grouped by plant."""
-    today = app_today()
     active_now = AttendanceRecord.query.filter_by(live_status='IN').all()
-    
+
     plants = {}
     for r in active_now:
         p_name = r.worker.plant.name if r.worker and r.worker.plant else "Unknown"
@@ -182,19 +293,5 @@ def monitoring_active():
             'checkin_time': r.checkin_time.strftime('%H:%M') if r.checkin_time else None,
             'contractor': r.worker.contractor.name if r.worker.contractor else None
         })
-    
+
     return jsonify({'plants': plants}), 200
-
-
-def cleanup_old_history():
-    """Remove attendance records older than 30 days."""
-    try:
-        from datetime import date, timedelta
-        limit = app_today() - timedelta(days=30)
-        deleted = AttendanceRecord.query.filter(AttendanceRecord.date < limit).delete()
-        db.session.commit()
-        if deleted > 0:
-            print(f"[CLEANUP] Automatically removed {deleted} records older than 1 month.")
-    except Exception as e:
-        print(f"[CLEANUP] Error: {e}")
-

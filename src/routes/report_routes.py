@@ -1,6 +1,6 @@
 from flask import Blueprint, request, jsonify, send_file
 from flask_jwt_extended import jwt_required
-from src.models.attendance_model import AttendanceRecord
+from src.models.attendance_model import AttendanceRecord, daily_totals, sum_hours, format_hours
 from src.models.worker_model import Worker
 from src.models.plant_model import Plant
 from src.models.contractor_model import Contractor
@@ -62,54 +62,78 @@ def export_excel():
     records = q.order_by(AttendanceRecord.date, Worker.name, AttendanceRecord.id).all()
 
     rows = []
-    grouped_records = {}
+    entry_numbers = {}
     for r in records:
-        key = (r.worker_id, r.date.isoformat() if r.date else '')
-        grouped_records.setdefault(key, []).append(r)
+        w = r.worker
+        key = (r.worker_id, r.date)
+        entry_numbers[key] = entry_numbers.get(key, 0) + 1
+        if r.checkin_time and (r.checkout_time or r.live_status == 'IN'):
+            r.calculate_hours()
+        rows.append({
+            'Entry #': entry_numbers[key],
+            'Worker Code': w.worker_code if w else '',
+            'Name': w.name if w else '',
+            'Plant': w.plant.name if w and w.plant else '',
+            'Contractor': w.contractor.name if w and w.contractor else '',
+            'Check In Date': r.date.isoformat() if r.date else '',
+            'Check In Time': r.checkin_time.strftime('%H:%M') if r.checkin_time else '',
+            'Check Out Date': r.checkout_date.isoformat() if r.checkout_date else (
+                r.date.isoformat() if r.checkout_time and r.date else ''
+            ),
+            'Check Out Time': r.checkout_time.strftime('%H:%M') if r.checkout_time else '',
+            'Working Hours': r.total_hours or 0,
+            'Working Time': format_hours(r.total_hours),
+            'Status': 'Still IN' if r.live_status == 'IN' else 'Checked out',
+        })
 
-    for key, grouped in grouped_records.items():
-        worker_id, date_key = key
-        for entry_no, r in enumerate(grouped, start=1):
-            w = r.worker
-            if r.checkin_time and (r.checkout_time or r.live_status == 'IN'):
-                r.calculate_hours()
-            rows.append({
-                'Entry #': entry_no,
-                'Worker Code': w.worker_code if w else '',
-                'Name': w.name if w else '',
-                'Plant': w.plant.name if w and w.plant else '',
-                'Contractor': w.contractor.name if w and w.contractor else '',
-                'Shift': r.shift_type or '',
-                # 'Date': r.date.isoformat() if r.date else '',
-                'Check In Date': r.date.isoformat() if r.date else '',
-                'Check Out Date': r.checkout_date.isoformat() if r.checkout_date else (
-                    r.date.isoformat() if r.checkout_time and r.date else ''
-                ),
-                'Check In Time': r.checkin_time.strftime('%H:%M') if r.checkin_time else '',
-                'Check Out Time': r.checkout_time.strftime('%H:%M') if r.checkout_time else '',
-                'Total Working Hours': r.total_hours or 0,
-                'Overtime Hours': r.overtime_hours or 0,
-                'Overtime Minutes': r.overtime_minutes,
-                'Status': r.status or '',
-                'Live Status': r.live_status or '',
-            })
+    # Sessions are counted on the day they started, so a 19:00-02:00 session is that day's.
+    day_rows = []
+    worker_totals = {}
+    for (worker_id, day), t in sorted(daily_totals(records).items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        if day is None or not (date_from <= day <= date_to):
+            continue
+        w = next((r.worker for r in records if r.worker_id == worker_id), None)
+        day_rows.append({
+            'Date': day.isoformat(),
+            'Worker Code': w.worker_code if w else '',
+            'Name': w.name if w else '',
+            'Plant': w.plant.name if w and w.plant else '',
+            'Sessions': t['sessions'],
+            'Total Hours': t['total_hours'],
+            'Total Time': format_hours(t['total_hours']),
+        })
+        agg = worker_totals.setdefault(worker_id, {'worker': w, 'days': 0, 'hours': 0.0})
+        agg['days'] += 1
+        agg['hours'] += t['total_hours']
 
-    df = pd.DataFrame(rows)
+    worker_rows = [{
+        'Worker Code': a['worker'].worker_code if a['worker'] else '',
+        'Name': a['worker'].name if a['worker'] else '',
+        'Plant': a['worker'].plant.name if a['worker'] and a['worker'].plant else '',
+        'Days Worked': a['days'],
+        'Total Hours': round(a['hours'], 2),
+        'Total Time': format_hours(a['hours']),
+    } for a in sorted(worker_totals.values(), key=lambda a: (a['worker'].name if a['worker'] else ''))]
+
+    sheets = [
+        ('Daily Totals', pd.DataFrame(day_rows, columns=['Date', 'Worker Code', 'Name', 'Plant', 'Sessions', 'Total Hours', 'Total Time'])),
+        ('Worker Totals', pd.DataFrame(worker_rows, columns=['Worker Code', 'Name', 'Plant', 'Days Worked', 'Total Hours', 'Total Time'])),
+        ('Sessions', pd.DataFrame(rows, columns=['Entry #', 'Worker Code', 'Name', 'Plant', 'Contractor', 'Check In Date', 'Check In Time', 'Check Out Date', 'Check Out Time', 'Working Hours', 'Working Time', 'Status'])),
+    ]
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine='openpyxl') as writer:
-        df.to_excel(writer, sheet_name='Attendance', index=False)
-        ws = writer.sheets['Attendance']
-        # Basic styling
         header_fill = PatternFill(start_color='F97316', end_color='F97316', fill_type='solid')
         header_font = Font(bold=True, color='FFFFFF')
-        for col_idx, col in enumerate(df.columns, 1):
-            cell = ws.cell(row=1, column=col_idx)
-            cell.fill = header_fill
-            cell.font = header_font
-            cell.alignment = Alignment(horizontal='center')
-        for col_idx in range(1, len(df.columns) + 1):
-            ws.column_dimensions[get_column_letter(col_idx)].width = 16
+        for sheet_name, df in sheets:
+            df.to_excel(writer, sheet_name=sheet_name, index=False)
+            ws = writer.sheets[sheet_name]
+            for col_idx in range(1, len(df.columns) + 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal='center')
+                ws.column_dimensions[get_column_letter(col_idx)].width = 16
 
     buf.seek(0)
     filename = f'attendance_{date_from}_{date_to}.xlsx'
@@ -133,13 +157,13 @@ def summary():
     for i in range(6, -1, -1):
         d = today - timedelta(days=i)
         records = AttendanceRecord.query.filter_by(date=d).all()
-        present = sum(1 for r in records if r.status in ('Present', 'Late'))
+        present = len({r.worker_id for r in records if r.status in ('Present', 'Late')})
         total = Worker.query.filter_by(is_active=True).count()
         chart_data.append({
             'date': d.isoformat(),
             'day': d.strftime('%a'),
             'present': present,
-            'absent': total - present,
+            'absent': max(0, total - present),
         })
 
     # Plant breakdown
@@ -169,11 +193,13 @@ def summary():
         if record.checkin_time and (record.checkout_time or record.live_status == 'IN'):
             record.calculate_hours()
     monthly_ot = sum(record.overtime_hours or 0 for record in monthly_records)
+    monthly_hours = sum_hours(monthly_records)
 
     return jsonify({
         'chart_data': chart_data,
         'plant_breakdown': plant_data,
         'monthly_overtime_hours': round(float(monthly_ot), 2),
+        'monthly_total_hours': round(float(monthly_hours), 2),
     }), 200
 
 
@@ -197,8 +223,14 @@ def worker_history(worker_id):
             AttendanceRecord.date >= limit
         ).order_by(AttendanceRecord.date.desc()).all()
     
+    totals = daily_totals(records)
     return jsonify({
-        'history': [r.to_dict() for r in records]
+        'history': [r.to_dict() for r in records],
+        'daily_totals': [
+            {'date': day.isoformat(), 'sessions': t['sessions'], 'total_hours': t['total_hours']}
+            for (_, day), t in sorted(totals.items(), key=lambda kv: kv[0][1], reverse=True) if day
+        ],
+        'total_hours': round(sum(t['total_hours'] for t in totals.values()), 2),
     }), 200
 
 
@@ -219,31 +251,34 @@ def export_worker_excel(worker_id):
     ).order_by(AttendanceRecord.date.asc(), AttendanceRecord.id.asc()).all()
     
     rows = []
-    # Add an entry counter to show repeated entries clearly
     for idx, r in enumerate(records, start=1):
         if r.checkin_time and (r.checkout_time or r.live_status == 'IN'):
             r.calculate_hours()
         rows.append({
             'Entry #': idx,
-            'Date': r.date.isoformat(),
             'Check In Date': r.date.isoformat(),
+            'In': r.checkin_time.strftime('%H:%M') if r.checkin_time else '',
             'Check Out Date': r.checkout_date.isoformat() if r.checkout_date else (
                 r.date.isoformat() if r.checkout_time and r.date else ''
             ),
-            'Shift': r.shift_type,
-            'In': r.checkin_time.strftime('%H:%M') if r.checkin_time else '',
             'Out': r.checkout_time.strftime('%H:%M') if r.checkout_time else '',
-            'Total Hrs': r.total_hours,
-            'OT Hrs': r.overtime_hours,
-            'OT Minutes': r.overtime_minutes,
-            'Status': r.status
+            'Working Hours': r.total_hours,
+            'Working Time': format_hours(r.total_hours),
         })
-    
-    df = pd.DataFrame(rows)
+    day_rows = [{
+        'Date': day.isoformat(),
+        'Sessions': t['sessions'],
+        'Total Hours': t['total_hours'],
+        'Total Time': format_hours(t['total_hours']),
+    } for (_, day), t in sorted(daily_totals(records).items(), key=lambda kv: kv[0][1])]
+
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine='openpyxl') as writer:
-        df.to_excel(writer, sheet_name=f'History_{worker.worker_code}', index=False)
-    
+        pd.DataFrame(day_rows, columns=['Date', 'Sessions', 'Total Hours', 'Total Time']).to_excel(
+            writer, sheet_name='Daily Totals', index=False)
+        pd.DataFrame(rows, columns=['Entry #', 'Check In Date', 'In', 'Check Out Date', 'Out', 'Working Hours', 'Working Time']).to_excel(
+            writer, sheet_name='Sessions', index=False)
+
     buf.seek(0)
     return send_file(
         buf,

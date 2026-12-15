@@ -1,16 +1,25 @@
 from src.extention import db
-from datetime import datetime, date, time
+from datetime import datetime, timedelta
 from src.apptime import now as app_now, today as app_today
 
+
 class AttendanceRecord(db.Model):
+    """One work session: a check-in and, once the worker leaves, its check-out.
+
+    A session belongs to the day it started (`date`), even when it ends after midnight
+    (`checkout_date`). A worker can have several sessions on one day; the day's working
+    time is the sum of them (see day_total_hours).
+    """
     __tablename__ = 'attendance'
 
     id = db.Column(db.Integer, primary_key=True)
     worker_id = db.Column(db.Integer, db.ForeignKey('workers.id'), nullable=False)
-    date = db.Column(db.Date, nullable=False, default=date.today)
+    date = db.Column(db.Date, nullable=False, default=app_today)
     checkout_date = db.Column(db.Date)
 
-    shift_type = db.Column(db.Enum('Day', 'Night', 'Rest'), nullable=False)
+    # Kept for older records. The plant no longer works to shifts, so new sessions leave it
+    # empty; src/__init__.py relaxes the old NOT NULL constraint on existing databases.
+    shift_type = db.Column(db.Enum('Day', 'Night', 'Rest'), nullable=True)
     checkin_time = db.Column(db.Time)
     checkout_time = db.Column(db.Time)
     checkin_photo = db.Column(db.String(500))   # path to check-in snapshot
@@ -25,23 +34,35 @@ class AttendanceRecord(db.Model):
 
     created_at = db.Column(db.DateTime, default=app_now)
 
+    def checkin_at(self):
+        """Full local datetime of the check-in, or None."""
+        if not (self.date and self.checkin_time):
+            return None
+        return datetime.combine(self.date, self.checkin_time)
+
+    def checkout_at(self):
+        """Full local datetime of the check-out, or None while the worker is still in.
+
+        Records made before checkout_date existed only hold a time; a check-out time
+        earlier than the check-in then means the session ran past midnight.
+        """
+        if not self.checkout_time:
+            return None
+        end = datetime.combine(self.checkout_date or self.date or app_today(), self.checkout_time)
+        start = self.checkin_at()
+        if start and end < start:
+            end += timedelta(days=1)
+        return end
+
     def calculate_hours(self, reference_time=None):
-        """Calculate elapsed and overtime, using 8 hours as the standard day."""
-        if not self.checkin_time:
+        """Elapsed working time; an open session counts up to now."""
+        start = self.checkin_at()
+        if not start:
             return
-
-        from datetime import timedelta
-        start_date = self.date or app_today()
-        cin = datetime.combine(start_date, self.checkin_time)
-        if self.checkout_time:
-            end_date = self.checkout_date or start_date
-            cout = datetime.combine(end_date, self.checkout_time)
-        else:
-            cout = reference_time or app_now()
-        if cout < cin:
-            cout += timedelta(days=1)
-
-        total_minutes = max(0, round((cout - cin).total_seconds() / 60))
+        end = self.checkout_at() or reference_time or app_now()
+        if end < start:
+            end = start
+        total_minutes = round((end - start).total_seconds() / 60)
         overtime_minutes = max(0, total_minutes - 8 * 60)
         self.total_hours = round(total_minutes / 60, 2)
         self.overtime_hours = round(overtime_minutes / 60, 2)
@@ -76,3 +97,39 @@ class AttendanceRecord(db.Model):
             'status': self.status,
             'photo_url': f'/api/attendance/{self.id}/checkin-photo' if self.checkin_photo else None,
         }
+
+
+def sum_hours(records):
+    """Total working hours of the given sessions (open ones count up to now)."""
+    total = 0.0
+    for r in records:
+        if r.checkin_time:
+            r.calculate_hours()
+            total += r.total_hours or 0
+    return round(total, 2)
+
+
+def day_total_hours(worker_id, day):
+    """A worker's total working hours for the sessions that started on `day`."""
+    records = AttendanceRecord.query.filter_by(worker_id=worker_id, date=day).all()
+    return sum_hours(records)
+
+
+def daily_totals(records):
+    """Group sessions by (worker_id, date) and sum each group.
+
+    Returns {(worker_id, date): {'sessions': n, 'total_hours': h}}.
+    """
+    groups = {}
+    for r in records:
+        groups.setdefault((r.worker_id, r.date), []).append(r)
+    return {
+        key: {'sessions': len(items), 'total_hours': sum_hours(items)}
+        for key, items in groups.items()
+    }
+
+
+def format_hours(hours):
+    """7.5 -> '7h 30m'."""
+    minutes = int(round((hours or 0) * 60))
+    return f'{minutes // 60}h {minutes % 60:02d}m'

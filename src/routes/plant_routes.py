@@ -23,7 +23,7 @@ def get_plant(plant_id):
 @plant_bp.route('/', methods=['POST'])
 @jwt_required()
 def create_plant():
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     name = data.get('name', '').strip()
     if not name:
         return jsonify({'error': 'name required'}), 400
@@ -37,7 +37,7 @@ def create_plant():
 @jwt_required()
 def update_plant(plant_id):
     p = Plant.query.get_or_404(plant_id)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     p.name = data.get('name', p.name)
     p.location = data.get('location', p.location)
     p.capacity = data.get('capacity', p.capacity)
@@ -49,7 +49,11 @@ def update_plant(plant_id):
 @jwt_required()
 def delete_plant(plant_id):
     p = Plant.query.get_or_404(plant_id)
-    # soft-delete if you prefer; here we fully delete
+    from src.models.worker_model import Worker
+    assigned = Worker.query.filter_by(plant_id=p.id).count()
+    if assigned:
+        return jsonify({'error': f'{assigned} worker(s), including deactivated ones, still belong to this plant. '
+                                 'Move them to another plant first.'}), 409
     db.session.delete(p)
     db.session.commit()
     return jsonify({'message': 'Plant deleted'}), 200

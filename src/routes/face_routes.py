@@ -6,7 +6,7 @@ from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required
 from src.extention import db
 from src.models.worker_model import Worker
-from src.models.attendance_model import AttendanceRecord
+from src.models.attendance_model import AttendanceRecord, day_total_hours
 import os, base64, json, threading
 import numpy as np
 from datetime import date, datetime
@@ -163,7 +163,7 @@ def register_face():
     Register face embeddings for a worker.
     Expects: { worker_id, frames: [base64, ...] }  (5-10 frames)
     """
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     worker_id = data.get('worker_id')
     frames = data.get('frames', [])
 
@@ -226,20 +226,66 @@ def register_face():
     }), 200
 
 
+# A worker who stays in front of the camera, or turns back at the door, would otherwise be
+# checked out seconds after checking in. Scans this soon after the worker's last check-in
+# or check-out are answered but change nothing.
+SCAN_COOLDOWN_MINUTES = float(os.environ.get('SCAN_COOLDOWN_MINUTES', '10'))
+MATCH_THRESHOLD = float(os.environ.get('FACE_MATCH_THRESHOLD', '0.65'))
+
+
+def _public_worker(worker):
+    """What a scan result shows: enough to greet the worker, nothing private."""
+    return {
+        'id': worker.id,
+        'name': worker.name,
+        'worker_code': worker.worker_code,
+        'plant_name': worker.plant.name if worker.plant else None,
+    }
+
+
+def _public_record(record):
+    record.calculate_hours()
+    return {
+        'id': record.id,
+        'date': record.date.isoformat() if record.date else None,
+        'checkin_time': record.checkin_time.strftime('%H:%M') if record.checkin_time else None,
+        'checkout_time': record.checkout_time.strftime('%H:%M') if record.checkout_time else None,
+        'total_hours': record.total_hours,
+        'live_status': record.live_status,
+    }
+
+
+def _save_snapshot(worker, img_np):
+    try:
+        import cv2
+        ts = app_now().strftime('%Y%m%d_%H%M%S')
+        path = os.path.join(SNAPSHOT_DIR, f'{worker.worker_code}_{ts}.jpg')
+        if cv2.imwrite(path, img_np):
+            return path
+    except Exception:
+        pass
+    return None
+
+
 @face_bp.route('/recognize', methods=['POST'])
 @jwt_required()
 def recognize():
     """
-    Face-based check-in / check-out.
-    Expects: { frame: base64, mode: 'checkin'|'checkout', plant_id (optional) }
-    Returns matched worker + creates/updates attendance record.
-    """
-    data = request.get_json()
-    frame_b64 = data.get('frame')
-    mode = data.get('mode', 'checkin')  # 'checkin' or 'checkout'
+    Face-based attendance.
+    Expects: { frame: base64, mode: 'auto' | 'checkin' | 'checkout' }
 
-    if not frame_b64:
+    'auto' (the default) is the plant's rule: a worker's first scan checks them in and the
+    next one checks them out, at any time of day. 'checkin' and 'checkout' force a
+    direction for the staff check-in page.
+    """
+    data = request.get_json(silent=True) or {}
+    frame_b64 = data.get('frame')
+    mode = data.get('mode') or 'auto'
+
+    if not frame_b64 or not isinstance(frame_b64, str):
         return jsonify({'error': 'frame required'}), 400
+    if mode not in ('auto', 'checkin', 'checkout'):
+        return jsonify({'error': "mode must be 'auto', 'checkin' or 'checkout'"}), 400
 
     try:
         engine, _ = _get_engine(wait=False)
@@ -251,27 +297,27 @@ def recognize():
     # Extract embedding from incoming frame
     try:
         img_np = _b64_to_np(frame_b64)
+        if img_np is None:
+            return jsonify({'error': 'Could not read the camera image', 'match': False}), 422
         query_emb = _extract_embedding(img_np)
     except EngineLoading:
         return _busy_response('Face recognition is still starting up. Please try again in a minute.', loading=True)
     except EngineBusy:
         return _busy_response('The scanner is busy with another face. Please try again.')
     except Exception as ex:
-        return jsonify({'error': f'Could not process frame: {str(ex)}'}), 422
+        print(f"[FACE] Could not process frame: {ex}")
+        return jsonify({'error': 'Could not read the camera image', 'match': False}), 422
 
     if query_emb is None:
-        return jsonify({'error': 'No face detected in frame', 'match': False}), 422
+        return jsonify({'error': 'No face detected in frame', 'match': False, 'no_face': True}), 422
 
     # Load all worker embeddings and find best match
     workers = Worker.query.filter(Worker.face_embedding.isnot(None), Worker.is_active == True).all()
-    print(f"[FACE] Searching for match among {len(workers)} registered workers...")
     if not workers:
         return jsonify({'error': 'No registered faces in system', 'match': False}), 404
 
-    THRESHOLD = 0.65  # cosine similarity threshold
     best_score = -1
     best_worker = None
-
     for w in workers:
         emb = w.get_embedding()
         if emb:
@@ -280,78 +326,83 @@ def recognize():
                 best_score = score
                 best_worker = w
 
-    print(f"[FACE] Best match: {best_worker.name if best_worker else 'None'} (Score: {best_score:.4f})")
-    if best_score < THRESHOLD:
+    print(f"[FACE] Best match: {best_worker.worker_code if best_worker else 'None'} (Score: {best_score:.4f})")
+    if best_score < MATCH_THRESHOLD:
         return jsonify({
             'match': False,
             'confidence': round(best_score, 4),
             'message': 'No matching face found'
         }), 200
 
-    # Save snapshot
-    snapshot_path = None
-    try:
-        import cv2
-        ts = app_now().strftime('%Y%m%d_%H%M%S')
-        snap_name = f'{best_worker.worker_code}_{ts}.jpg'
-        snapshot_path = os.path.join(SNAPSHOT_DIR, snap_name)
-        cv2.imwrite(snapshot_path, img_np)
-    except Exception:
-        pass
+    # Lock the worker row so two scans arriving together cannot both check the worker in.
+    worker = Worker.query.filter_by(id=best_worker.id).with_for_update().first()
+    now = app_now()
+    open_record = (AttendanceRecord.query
+                   .filter_by(worker_id=worker.id, live_status='IN')
+                   .order_by(AttendanceRecord.id.asc()).first())
 
-    # Create/Update attendance record
-    today = app_today()
-    now_time = app_now().time()
+    action = mode if mode != 'auto' else ('checkout' if open_record else 'checkin')
+    base = {'match': True, 'confidence': round(best_score, 4), 'worker': _public_worker(worker)}
 
-    if mode == 'checkin':
-        # Lock the worker row so repeated live scans cannot create duplicate
-        # open records for the same worker.
-        best_worker = Worker.query.filter_by(id=best_worker.id).with_for_update().first()
-        record = AttendanceRecord.query.filter_by(worker_id=best_worker.id, live_status='IN').order_by(AttendanceRecord.id.asc()).first()
-        if record:
+    if action == 'checkin' and open_record:
+        db.session.rollback()
+        return jsonify({**base, 'action': 'none', 'already_checked_in': True,
+                        'record': _public_record(open_record)}), 200
+    if action == 'checkout' and not open_record:
+        db.session.rollback()
+        return jsonify({**base, 'action': 'none', 'not_checked_in': True}), 200
+
+    # Double-scan guard: the worker's most recent check-in or check-out.
+    if open_record:
+        last_action, last_at = 'checkin', open_record.checkin_at()
+    else:
+        last_closed = (AttendanceRecord.query
+                       .filter(AttendanceRecord.worker_id == worker.id,
+                               AttendanceRecord.checkout_time.isnot(None))
+                       .order_by(AttendanceRecord.id.desc()).first())
+        last_action, last_at = ('checkout', last_closed.checkout_at()) if last_closed else (None, None)
+
+    if last_at is not None:
+        elapsed = (now - last_at).total_seconds()
+        if 0 <= elapsed < SCAN_COOLDOWN_MINUTES * 60:
+            db.session.rollback()
             return jsonify({
-                'match': True,
-                'already_checked_in': True,
-                'worker': best_worker.to_dict(),
-                'confidence': round(best_score, 4),
-                'record': record.to_dict()
+                **base,
+                'action': 'ignored',
+                'ignored': True,
+                'last_action': last_action,
+                'last_time': last_at.strftime('%H:%M'),
+                'wait_minutes': max(1, int(-(-(SCAN_COOLDOWN_MINUTES * 60 - elapsed) // 60))),
             }), 200
 
+    snapshot_path = _save_snapshot(worker, img_np)
+
+    if action == 'checkin':
         record = AttendanceRecord(
-            worker_id=best_worker.id,
-            date=today,
-            shift_type=best_worker.shift_type,
-            checkin_time=now_time,
+            worker_id=worker.id,
+            date=now.date(),
+            shift_type=None,
+            checkin_time=now.time().replace(microsecond=0),
             checkin_photo=snapshot_path,
             live_status='IN',
             status='Present',
         )
         db.session.add(record)
-
-    elif mode == 'checkout':
-        best_worker = Worker.query.filter_by(id=best_worker.id).with_for_update().first()
-        record = AttendanceRecord.query.filter_by(worker_id=best_worker.id, live_status='IN').order_by(AttendanceRecord.id.asc()).first()
-        if not record:
-            return jsonify({
-                'match': True,
-                'not_checked_in': True,
-                'worker': best_worker.to_dict(),
-                'confidence': round(best_score, 4),
-            }), 200
-
-        record.checkout_time = now_time
-        record.checkout_date = today
+    else:
+        record = open_record
+        record.checkout_time = now.time().replace(microsecond=0)
+        record.checkout_date = now.date()
         record.checkout_photo = snapshot_path
         record.live_status = 'OUT'
         record.calculate_hours()
 
     db.session.commit()
     return jsonify({
-        'match': True,
-        'mode': mode,
-        'confidence': round(best_score, 4),
-        'worker': best_worker.to_dict(),
-        'record': record.to_dict()
+        **base,
+        'action': action,
+        'mode': action,
+        'record': _public_record(record),
+        'day_total_hours': day_total_hours(worker.id, record.date),
     }), 200
 
 

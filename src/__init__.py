@@ -1,10 +1,25 @@
-from flask import Flask
+from flask import Flask, jsonify, request
 from flask_cors import CORS
-from flask_jwt_extended import JWTManager
+from flask_jwt_extended import JWTManager, get_jwt, verify_jwt_in_request
 from src.extention import db
 from src.db_ssl import connect_args
+from src.apptime import now as app_now
 from sqlalchemy import inspect, text
+import logging
 import os
+import secrets
+
+log = logging.getLogger(__name__)
+
+# The only endpoints a door tablet's kiosk token may call.
+KIOSK_ENDPOINTS = {'face.recognize', 'face.status', 'kiosk.kiosk_me'}
+
+# Browsers may call the API only from these sites. Override with CORS_ORIGINS
+# (comma-separated) when the frontend moves to another domain.
+DEFAULT_CORS_ORIGINS = (
+    'https://dyneaattendence.online,https://www.dyneaattendence.online,'
+    'http://localhost:3000,http://127.0.0.1:3000'
+)
 
 def create_app():
     app = Flask(__name__)
@@ -29,14 +44,50 @@ def create_app():
         # the first query on a stale pooled connection fails instead of reconnecting.
         'pool_pre_ping': True,
     }
-    app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET', 'super-secret-jwt-key-change-in-production')
+    jwt_secret = os.environ.get('JWT_SECRET', '').strip()
+    if not jwt_secret:
+        # A fixed fallback published in the source would let anyone mint admin tokens.
+        # A random one is safe; the cost is that sign-ins end when the API restarts.
+        jwt_secret = secrets.token_urlsafe(48)
+        log.warning('[STARTUP] JWT_SECRET is not set; using a random key. Everyone, '
+                    'kiosk tablets included, must sign in again after each restart. '
+                    'Set JWT_SECRET to keep sign-ins across restarts.')
+    app.config['JWT_SECRET_KEY'] = jwt_secret
     app.config['JWT_ACCESS_TOKEN_EXPIRES'] = 86400  # 24 hours
     app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max upload
 
     # Extensions
     db.init_app(app)
     JWTManager(app)
-    CORS(app, resources={r"/api/*": {"origins": "*"}}, supports_credentials=True)
+    origins = [o.strip() for o in os.environ.get('CORS_ORIGINS', DEFAULT_CORS_ORIGINS).split(',') if o.strip()]
+    # The frontend sends a bearer token, never cookies, so credentials stay off.
+    CORS(app, resources={r"/api/*": {"origins": origins}})
+
+    @app.before_request
+    def _confine_kiosk_tokens():
+        """Keep door-tablet tokens to face scanning, and honour revocation."""
+        if request.method == 'OPTIONS' or not request.headers.get('Authorization', '').startswith('Bearer '):
+            return None
+        try:
+            verify_jwt_in_request(optional=True)
+        except Exception:
+            return None  # the endpoint's own @jwt_required reports the bad token
+        if get_jwt().get('scope') != 'kiosk':
+            return None
+        if request.endpoint not in KIOSK_ENDPOINTS:
+            return jsonify({'error': 'A kiosk tablet cannot open this page.'}), 403
+
+        from src.auth_helpers import kiosk_device_id
+        from src.models.kiosk_model import KioskDevice
+        device = db.session.get(KioskDevice, kiosk_device_id())
+        if not device or device.revoked:
+            return jsonify({'error': 'This tablet has been switched off by an admin.',
+                            'kiosk_revoked': True}), 401
+        now = app_now()
+        if not device.last_seen_at or (now - device.last_seen_at).total_seconds() > 300:
+            device.last_seen_at = now
+            db.session.commit()
+        return None
 
     # Register blueprints
     from src.routes.auth_routes import auth_bp
@@ -46,6 +97,7 @@ def create_app():
     from src.routes.report_routes import report_bp
     from src.routes.plant_routes import plant_bp
     from src.routes.shift_routes import shift_bp
+    from src.routes.kiosk_routes import kiosk_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(worker_bp, url_prefix='/api/workers')
@@ -54,6 +106,7 @@ def create_app():
     app.register_blueprint(report_bp, url_prefix='/api/reports')
     app.register_blueprint(plant_bp, url_prefix='/api/plants')
     app.register_blueprint(shift_bp, url_prefix='/api/shifts')
+    app.register_blueprint(kiosk_bp, url_prefix='/api/kiosk')
 
     @app.route('/')
     def root():
@@ -101,6 +154,7 @@ def _init_database(app):
     try:
         db.create_all()
         _ensure_attendance_checkout_date()
+        _ensure_attendance_shift_optional()
         _seed_initial_data()
         app.config['DB_INIT_ERROR'] = None
     except Exception as exc:
@@ -116,6 +170,20 @@ def _ensure_attendance_checkout_date():
         db.session.commit()
 
 
+def _ensure_attendance_shift_optional():
+    """Let new sessions be saved without a shift.
+
+    Older installations created attendance.shift_type as NOT NULL, so a check-in for a
+    worker without a shift failed with a database error.
+    """
+    if db.engine.dialect.name != 'mysql':
+        return
+    column = next((c for c in inspect(db.engine).get_columns('attendance') if c['name'] == 'shift_type'), None)
+    if column is not None and not column.get('nullable', True):
+        db.session.execute(text("ALTER TABLE attendance MODIFY shift_type ENUM('Day','Night','Rest') NULL"))
+        db.session.commit()
+
+
 def _seed_initial_data():
     """Seed initial admin user and reference data."""
     from src.models.user_model import User
@@ -124,11 +192,17 @@ def _seed_initial_data():
     from src.models.worker_model import Worker
     import bcrypt
 
-    # Seed admin
-    if not User.query.filter_by(email='admin@system.com').first():
-        hashed = bcrypt.hashpw('admin123'.encode(), bcrypt.gensalt()).decode()
-        admin = User(email='admin@system.com', password=hashed, role='admin', name='System Admin')
-        db.session.add(admin)
+    # First admin, only on an empty database and only with credentials from the
+    # environment. A built-in default password is the first thing an attacker tries.
+    if User.query.count() == 0:
+        admin_email = os.environ.get('ADMIN_EMAIL', '').strip()
+        admin_password = os.environ.get('ADMIN_PASSWORD', '')
+        if admin_email and len(admin_password) >= 8:
+            hashed = bcrypt.hashpw(admin_password.encode(), bcrypt.gensalt()).decode()
+            db.session.add(User(email=admin_email, password=hashed, role='admin', name='System Admin'))
+        else:
+            log.warning('[STARTUP] No users exist. Set ADMIN_EMAIL and ADMIN_PASSWORD '
+                        '(8+ characters) and restart to create the first admin.')
 
     # Consolidate legacy and previously seeded aliases without losing workers.
     contractor_names = {

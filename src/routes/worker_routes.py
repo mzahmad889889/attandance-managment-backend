@@ -4,13 +4,55 @@ from src.extention import db
 from src.models.worker_model import Worker
 from src.models.plant_model import Plant
 from src.models.contractor_model import Contractor
-import os, base64, io
+import os, base64, binascii, io, re
 from datetime import datetime
 
 worker_bp = Blueprint('workers', __name__)
 
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), '..', '..', 'uploads', 'workers')
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# Worker codes become file names, so they may hold only letters, digits, '-' and '_'.
+WORKER_CODE_RE = re.compile(r'^[A-Za-z0-9_-]{1,20}$')
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_PER_PAGE = 200
+
+
+def _save_photo(photo_b64, worker_code):
+    """Decode an uploaded photo, check it is a real image, and store it as a clean JPEG.
+
+    Re-encoding drops anything appended to the image and anything that only pretends to
+    be one. Raises ValueError for data that is not a usable picture.
+    """
+    if not isinstance(photo_b64, str):
+        raise ValueError('photo must be a base64 string')
+    if ',' in photo_b64:
+        photo_b64 = photo_b64.split(',', 1)[1]
+    try:
+        raw = base64.b64decode(photo_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError('photo is not valid base64')
+    if not raw or len(raw) > MAX_PHOTO_BYTES:
+        raise ValueError('photo is empty or too large')
+
+    from PIL import Image
+    try:
+        with Image.open(io.BytesIO(raw)) as probe:
+            probe.verify()
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.width > 4000 or img.height > 4000:
+                raise ValueError('photo is too large')
+            path = os.path.join(UPLOAD_DIR, f'{worker_code}.jpg')
+            img.convert('RGB').save(path, 'JPEG', quality=90)
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError('photo is not a valid image')
+    return path
+
+
+def _photo_error():
+    return jsonify({'error': 'The photo is not a valid JPEG or PNG image.'}), 400
 
 
 def _next_worker_code():
@@ -29,7 +71,7 @@ def _next_worker_code():
 @jwt_required()
 def list_workers():
     page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 50, type=int)
+    per_page = min(max(request.args.get('per_page', 50, type=int), 1), MAX_PER_PAGE)
     search = request.args.get('search', '')
     plant_id = request.args.get('plant_id', type=int)
     contractor_id = request.args.get('contractor_id', type=int)
@@ -65,22 +107,19 @@ def get_worker(worker_id):
 @worker_bp.route('/', methods=['POST'])
 @jwt_required()
 def create_worker():
-    data = request.get_json()
-
-    # Log incoming payload for debugging shift assignment issues
-    try:
-        current_app.logger.info(f"Create worker payload: {data}")
-    except Exception:
-        # If current_app logger isn't available for some reason, ignore logging
-        pass
+    data = request.get_json(silent=True) or {}
 
     # Auto-generate worker code if not provided
-    worker_code = data.get('worker_code') or _next_worker_code()
+    worker_code = str(data.get('worker_code') or '').strip() or _next_worker_code()
+    if not WORKER_CODE_RE.match(worker_code):
+        return jsonify({'error': 'Worker code may contain only letters, digits, - and _ (max 20).'}), 400
+    if not str(data.get('name') or '').strip():
+        return jsonify({'error': 'Worker name is required'}), 400
     if Worker.query.filter_by(worker_code=worker_code).first():
         return jsonify({'error': 'Worker code already exists'}), 409
 
-    plant = Plant.query.get(data.get('plant_id'))
-    contractor = Contractor.query.get(data.get('contractor_id'))
+    plant = db.session.get(Plant, data.get('plant_id')) if data.get('plant_id') else None
+    contractor = db.session.get(Contractor, data.get('contractor_id')) if data.get('contractor_id') else None
     if not plant or not contractor:
         return jsonify({'error': 'Invalid plant or contractor'}), 400
 
@@ -92,14 +131,9 @@ def create_worker():
     else:
         chosen_shift = 'Day'
 
-    try:
-        current_app.logger.info(f"Assigned shift (after interpret): {chosen_shift}")
-    except Exception:
-        pass
-
     w = Worker(
         worker_code=worker_code,
-        name=data.get('name', ''),
+        name=str(data.get('name')).strip(),
         age=data.get('age'),
         cnic=data.get('cnic'),
         phone=data.get('phone'),
@@ -112,15 +146,9 @@ def create_worker():
     photo_b64 = data.get('photo')
     if photo_b64:
         try:
-            if ',' in photo_b64:
-                photo_b64 = photo_b64.split(',')[1]
-            photo_bytes = base64.b64decode(photo_b64)
-            path = os.path.join(UPLOAD_DIR, f'{worker_code}.jpg')
-            with open(path, 'wb') as f:
-                f.write(photo_bytes)
-            w.photo_path = path
-        except Exception:
-            pass
+            w.photo_path = _save_photo(photo_b64, worker_code)
+        except ValueError:
+            return _photo_error()
 
     db.session.add(w)
     db.session.commit()
@@ -144,7 +172,7 @@ def create_worker():
 @jwt_required()
 def update_worker(worker_id):
     w = Worker.query.get_or_404(worker_id)
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
 
     w.name = data.get('name', w.name)
     w.age = data.get('age', w.age)
@@ -157,22 +185,22 @@ def update_worker(worker_id):
         w.shift_type = data.get('shift_type')
 
     if data.get('plant_id'):
+        if not db.session.get(Plant, data['plant_id']):
+            return jsonify({'error': 'Invalid plant'}), 400
         w.plant_id = data['plant_id']
     if data.get('contractor_id'):
+        if not db.session.get(Contractor, data['contractor_id']):
+            return jsonify({'error': 'Invalid contractor'}), 400
         w.contractor_id = data['contractor_id']
 
     photo_b64 = data.get('photo')
     if photo_b64:
+        if not WORKER_CODE_RE.match(w.worker_code or ''):
+            return jsonify({'error': 'This worker code cannot be used as a photo name'}), 400
         try:
-            if ',' in photo_b64:
-                photo_b64 = photo_b64.split(',')[1]
-            photo_bytes = base64.b64decode(photo_b64)
-            path = os.path.join(UPLOAD_DIR, f'{w.worker_code}.jpg')
-            with open(path, 'wb') as f:
-                f.write(photo_bytes)
-            w.photo_path = path
-        except Exception:
-            pass
+            w.photo_path = _save_photo(photo_b64, w.worker_code)
+        except ValueError:
+            return _photo_error()
 
     db.session.commit()
 
@@ -198,10 +226,12 @@ def delete_worker(worker_id):
 
 
 @worker_bp.route('/<int:worker_id>/photo', methods=['GET'])
+@jwt_required()
 def get_photo(worker_id):
+    # Face photos are biometric data: only signed-in staff may load them.
     w = Worker.query.get_or_404(worker_id)
-    if w.photo_path and os.path.exists(w.photo_path):
-        return send_file(w.photo_path, mimetype='image/jpeg')
+    if w.photo_path and os.path.isfile(w.photo_path):
+        return send_file(w.photo_path, mimetype='image/jpeg', max_age=0)
     return jsonify({'error': 'No photo'}), 404
 
 
