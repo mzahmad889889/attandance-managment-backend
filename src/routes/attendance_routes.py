@@ -257,6 +257,53 @@ def correct_checkout(record_id):
     return jsonify({'record': record.to_dict()}), 200
 
 
+MAX_BULK_CLOSE = 500
+
+
+@attendance_bp.route('/close-bulk', methods=['POST'])
+@admin_required
+def close_bulk():
+    """Admin: close forgotten sessions with zero hours (check-out = check-in).
+
+    For clearing test scans and old missed check-outs in one go. Only sessions still
+    open are touched; a session that already has a check-out keeps it.
+    Expects: { ids: [record_id, ...] }
+    """
+    data = request.get_json(silent=True) or {}
+    ids = data.get('ids')
+    if not isinstance(ids, list) or not ids:
+        return jsonify({'error': 'Select at least one record.'}), 400
+    if len(ids) > MAX_BULK_CLOSE:
+        return jsonify({'error': f'Select at most {MAX_BULK_CLOSE} records at a time.'}), 400
+    try:
+        ids = sorted({int(i) for i in ids})
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Invalid record ids.'}), 400
+
+    records = AttendanceRecord.query.filter(
+        AttendanceRecord.id.in_(ids),
+        AttendanceRecord.live_status == 'IN',
+        AttendanceRecord.checkout_time.is_(None),
+    ).all()
+    closed = []
+    for record in records:
+        start = record.checkin_at()
+        if not start:
+            continue
+        record.checkout_date = start.date()
+        record.checkout_time = start.time()
+        record.live_status = 'OUT'
+        record.calculate_hours()
+        closed.append(record.id)
+    db.session.commit()
+
+    admin = current_user()
+    current_app.logger.info('[ATTENDANCE] Admin %s closed %d session(s) with zero hours: %s',
+                            admin.id if admin else '?', len(closed), closed)
+    return jsonify({'closed': len(closed), 'closed_ids': closed,
+                    'skipped': len(ids) - len(closed)}), 200
+
+
 @attendance_bp.route('/<int:record_id>/checkin-photo', methods=['GET'])
 @jwt_required()
 def checkin_photo(record_id):
