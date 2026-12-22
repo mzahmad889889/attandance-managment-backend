@@ -6,7 +6,7 @@ from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required
 from src.extention import db
 from src.models.worker_model import Worker
-from src.models.attendance_model import AttendanceRecord, day_total_hours
+from src.models.attendance_model import AttendanceRecord, day_total_hours, current_open_session
 import os, base64, json, threading
 import numpy as np
 from datetime import date, datetime
@@ -111,6 +111,11 @@ def _b64_to_np(b64_str):
     return img
 
 
+def _largest_face(faces):
+    """The person closest to the camera, not a colleague passing behind them."""
+    return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
+
+
 def _extract_embedding(img_np, wait_seconds=RECOGNIZE_WAIT_SECONDS):
     """Extract embedding from numpy image, return list of floats or None.
 
@@ -130,7 +135,7 @@ def _extract_embedding(img_np, wait_seconds=RECOGNIZE_WAIT_SECONDS):
             _infer_lock.release()
         if not faces:
             return None
-        return faces[0].embedding.tolist()
+        return _largest_face(faces).embedding.tolist()
     else:
         import cv2, tempfile
         from deepface import DeepFace
@@ -205,6 +210,16 @@ def register_face():
 
     # Average the embeddings for robustness
     avg_embedding = np.mean(embeddings, axis=0).tolist()
+
+    # The same face on two worker profiles makes scans jump between them: checked in as one,
+    # then "checked in" again as the other instead of out.
+    for other in Worker.query.filter(Worker.id != worker.id, Worker.is_active == True,
+                                     Worker.face_embedding.isnot(None)).all():
+        if _cosine_similarity(avg_embedding, other.get_embedding()) >= MATCH_THRESHOLD:
+            return jsonify({'error': f'This face is already registered to {other.name} '
+                                     f'({other.worker_code}). Delete that worker first if it is '
+                                     'a duplicate.'}), 409
+
     worker.set_embedding(avg_embedding)
     print(f"[FACE] SUCCESS: Saved average embedding (length {len(avg_embedding)}) to worker {worker.worker_code}")
 
@@ -318,15 +333,20 @@ def recognize():
 
     best_score = -1
     best_worker = None
+    matches = []
     for w in workers:
         emb = w.get_embedding()
         if emb:
             score = _cosine_similarity(query_emb, emb)
+            if score >= MATCH_THRESHOLD:
+                matches.append(w.worker_code)
             if score > best_score:
                 best_score = score
                 best_worker = w
 
     print(f"[FACE] Best match: {best_worker.worker_code if best_worker else 'None'} (Score: {best_score:.4f})")
+    if len(matches) > 1:
+        print(f"[FACE] WARNING: one face matches several workers, probably duplicates: {', '.join(matches)}")
     if best_score < MATCH_THRESHOLD:
         return jsonify({
             'match': False,
@@ -335,11 +355,16 @@ def recognize():
         }), 200
 
     # Lock the worker row so two scans arriving together cannot both check the worker in.
-    worker = Worker.query.filter_by(id=best_worker.id).with_for_update().first()
+    # End the current transaction first: MySQL would otherwise keep showing the attendance
+    # rows as they were before we waited for the lock, and miss the other scan's check-in.
+    worker_id = best_worker.id
+    db.session.rollback()
+    worker = Worker.query.filter_by(id=worker_id).with_for_update().first()
+    if not worker:
+        db.session.rollback()
+        return jsonify({'match': False, 'message': 'No matching face found'}), 200
     now = app_now()
-    open_record = (AttendanceRecord.query
-                   .filter_by(worker_id=worker.id, live_status='IN')
-                   .order_by(AttendanceRecord.id.asc()).first())
+    open_record = current_open_session(worker.id, now, expire=(mode != 'checkout'))
 
     action = mode if mode != 'auto' else ('checkout' if open_record else 'checkin')
     base = {'match': True, 'confidence': round(best_score, 4), 'worker': _public_worker(worker)}

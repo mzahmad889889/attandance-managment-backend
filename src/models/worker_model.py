@@ -56,7 +56,11 @@ class Worker(db.Model):
             from src.models.attendance_model import AttendanceRecord
             from datetime import date
             today = app_today()
-            att = AttendanceRecord.query.filter_by(worker_id=self.id, date=today).order_by(AttendanceRecord.id.desc()).first()
+            # A worker who came in before midnight is still in, though the record is yesterday's.
+            att = (AttendanceRecord.query
+                   .filter(AttendanceRecord.worker_id == self.id,
+                           db.or_(AttendanceRecord.date == today, AttendanceRecord.live_status == 'IN'))
+                   .order_by(AttendanceRecord.id.desc()).first())
             if att:
                 d['live_status'] = att.live_status
                 d['checkin_time'] = att.checkin_time.strftime('%H:%M') if att.checkin_time else None

@@ -1,7 +1,7 @@
 from flask import Blueprint, request, jsonify, send_file, current_app
 from flask_jwt_extended import jwt_required
 from src.extention import db
-from src.models.attendance_model import AttendanceRecord, daily_totals, sum_hours
+from src.models.attendance_model import AttendanceRecord, current_open_session, daily_totals, sum_hours
 from src.models.worker_model import Worker
 from src.auth_helpers import admin_required, current_user
 from sqlalchemy import or_
@@ -100,7 +100,8 @@ def today_stats():
     total_workers = Worker.query.filter_by(is_active=True).count()
     records_today = AttendanceRecord.query.filter_by(date=today).all()
     present = len({r.worker_id for r in records_today if r.status in ('Present', 'Late')})
-    live_in = AttendanceRecord.query.filter_by(live_status='IN').count()
+    live_in = (db.session.query(AttendanceRecord.worker_id)
+               .filter(AttendanceRecord.live_status == 'IN').distinct().count())
     total_hours = sum_hours(records_today)
     overtime = sum(r.overtime_hours or 0 for r in records_today)
 
@@ -129,13 +130,15 @@ def manual_checkin():
 
     # Lock the worker row so concurrent camera/manual requests cannot create
     # multiple open attendance records for the same worker.
-    worker = Worker.query.filter_by(id=worker.id).with_for_update().first()
-    record = AttendanceRecord.query.filter_by(worker_id=worker.id, live_status='IN').order_by(AttendanceRecord.id.asc()).first()
+    worker_id = worker.id
+    db.session.rollback()  # so the reads below see what a concurrent scan just saved
+    worker = Worker.query.filter_by(id=worker_id).with_for_update().first()
+    now = app_now()
+    record = current_open_session(worker.id, now)
 
     if record:
         return jsonify({'error': 'Already checked in', 'record': record.to_dict()}), 409
 
-    now = app_now()
     record = AttendanceRecord(
         worker_id=worker.id,
         date=now.date(),
@@ -161,13 +164,15 @@ def manual_checkout():
     if not worker:
         return jsonify({'error': 'Worker not found'}), 404
 
-    worker = Worker.query.filter_by(id=worker.id).with_for_update().first()
-    record = AttendanceRecord.query.filter_by(worker_id=worker.id, live_status='IN').order_by(AttendanceRecord.id.asc()).first()
+    worker_id = worker.id
+    db.session.rollback()  # so the reads below see what a concurrent scan just saved
+    worker = Worker.query.filter_by(id=worker_id).with_for_update().first()
+    now = app_now()
+    record = current_open_session(worker.id, now, expire=False)
 
     if not record:
         return jsonify({'error': 'Worker not checked in'}), 409
 
-    now = app_now()
     record.checkout_time = now.time().replace(microsecond=0)
     record.checkout_date = now.date()
     record.live_status = 'OUT'
@@ -189,6 +194,13 @@ def _sessions_needing_review():
         start = r.checkin_at()
         if start and (now - start).total_seconds() > LONG_SESSION_HOURS * 3600:
             found.append(r)
+
+    # Forgotten check-outs the worker's next scan has moved past; they need a real time.
+    found.extend(AttendanceRecord.query.filter(
+        AttendanceRecord.live_status == 'OUT',
+        AttendanceRecord.checkin_time.isnot(None),
+        AttendanceRecord.checkout_time.is_(None),
+    ).all())
 
     since = app_today() - timedelta(days=REVIEW_LOOKBACK_DAYS)
     closed = AttendanceRecord.query.filter(
@@ -265,8 +277,8 @@ MAX_BULK_CLOSE = 500
 def close_bulk():
     """Admin: close forgotten sessions with zero hours (check-out = check-in).
 
-    For clearing test scans and old missed check-outs in one go. Only sessions still
-    open are touched; a session that already has a check-out keeps it.
+    For clearing test scans and old missed check-outs in one go. Only sessions without a
+    check-out are touched; a session that already has a check-out keeps it.
     Expects: { ids: [record_id, ...] }
     """
     data = request.get_json(silent=True) or {}
@@ -282,7 +294,6 @@ def close_bulk():
 
     records = AttendanceRecord.query.filter(
         AttendanceRecord.id.in_(ids),
-        AttendanceRecord.live_status == 'IN',
         AttendanceRecord.checkout_time.is_(None),
     ).all()
     closed = []

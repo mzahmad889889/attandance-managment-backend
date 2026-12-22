@@ -1,6 +1,11 @@
 from src.extention import db
+import os
 from datetime import datetime, timedelta
 from src.apptime import now as app_now, today as app_today
+
+# A session still open after this long is a forgotten check-out: the worker's next scan
+# starts a new day instead of closing it. Below this, the next scan is always a check-out.
+MISSED_CHECKOUT_HOURS = float(os.environ.get('MISSED_CHECKOUT_HOURS', '18'))
 
 
 class AttendanceRecord(db.Model):
@@ -54,10 +59,20 @@ class AttendanceRecord(db.Model):
             end += timedelta(days=1)
         return end
 
+    @property
+    def missed_checkout(self):
+        """Closed without a check-out time because the worker forgot to scan out."""
+        return self.live_status == 'OUT' and bool(self.checkin_time) and not self.checkout_time
+
     def calculate_hours(self, reference_time=None):
         """Elapsed working time; an open session counts up to now."""
         start = self.checkin_at()
         if not start:
+            return
+        if self.missed_checkout:
+            # Nobody knows when the worker left; count nothing until an admin sets it.
+            self.total_hours = 0.0
+            self.overtime_hours = 0.0
             return
         end = self.checkout_at() or reference_time or app_now()
         if end < start:
@@ -94,9 +109,34 @@ class AttendanceRecord(db.Model):
             'overtime_hours': self.overtime_hours,
             'overtime_minutes': self.overtime_minutes,
             'live_status': self.live_status,
+            'missed_checkout': self.missed_checkout,
             'status': self.status,
             'photo_url': f'/api/attendance/{self.id}/checkin-photo' if self.checkin_photo else None,
         }
+
+
+def current_open_session(worker_id, now, expire=True):
+    """The session the worker is in right now, or None.
+
+    Any older session left open is marked as a missed check-out, so one forgotten scan
+    cannot turn every later check-out into a check-in. With expire=False the newest open
+    session is returned however old it is (someone explicitly asked to check out).
+
+    Call with the worker row locked. The caller commits.
+    """
+    open_records = (AttendanceRecord.query
+                    .filter_by(worker_id=worker_id, live_status='IN')
+                    .order_by(AttendanceRecord.id.desc()).all())
+    current = open_records[0] if open_records else None
+    if current and expire:
+        start = current.checkin_at()
+        if not start or (now - start).total_seconds() > MISSED_CHECKOUT_HOURS * 3600:
+            current = None
+    for record in open_records:
+        if record is not current:
+            record.live_status = 'OUT'
+            record.calculate_hours()
+    return current
 
 
 def sum_hours(records):

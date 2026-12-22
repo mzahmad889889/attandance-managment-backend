@@ -83,7 +83,8 @@ def export_excel():
             'Check Out Time': r.checkout_time.strftime('%H:%M') if r.checkout_time else '',
             'Working Hours': r.total_hours or 0,
             'Working Time': format_hours(r.total_hours),
-            'Status': 'Still IN' if r.live_status == 'IN' else 'Checked out',
+            'Status': ('Still IN' if r.live_status == 'IN' else
+                       'Missed check-out' if r.missed_checkout else 'Checked out'),
         })
 
     # Sessions are counted on the day they started, so a 19:00-02:00 session is that day's.
