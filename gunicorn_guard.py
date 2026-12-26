@@ -18,6 +18,7 @@ Both layers are switched on from gunicorn.conf.py.
 """
 import logging
 import os
+import re
 import signal
 import socket
 import threading
@@ -83,6 +84,18 @@ class _StalledClientFilter(logging.Filter):
         return True
 
 
+class _MachineKeyFilter(logging.Filter):
+    """Hide the secret in a face machine's address (/api/hik/<key>) from the access log."""
+
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, dict):
+            for name, value in list(args.items()):
+                if isinstance(value, str) and '/api/hik/' in value:
+                    args[name] = re.sub(r'/api/hik/[^\s?"]+', '/api/hik/***', value)
+        return True
+
+
 class _ProbeFilter(logging.Filter):
     """Keep the watchdog's own requests out of the access log."""
 
@@ -95,6 +108,7 @@ def hide_probe_from_access_log():
     """Must run before workers fork, since they write the access log."""
     if not _installed['probe_filter']:
         logging.getLogger('gunicorn.access').addFilter(_ProbeFilter())
+        logging.getLogger('gunicorn.access').addFilter(_MachineKeyFilter())
         _installed['probe_filter'] = True
 
 

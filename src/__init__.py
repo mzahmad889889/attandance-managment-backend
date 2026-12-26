@@ -98,6 +98,7 @@ def create_app():
     from src.routes.plant_routes import plant_bp
     from src.routes.shift_routes import shift_bp
     from src.routes.kiosk_routes import kiosk_bp
+    from src.routes.machine_routes import hik_bp, machine_bp
 
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(worker_bp, url_prefix='/api/workers')
@@ -107,6 +108,8 @@ def create_app():
     app.register_blueprint(plant_bp, url_prefix='/api/plants')
     app.register_blueprint(shift_bp, url_prefix='/api/shifts')
     app.register_blueprint(kiosk_bp, url_prefix='/api/kiosk')
+    app.register_blueprint(machine_bp, url_prefix='/api/machines')
+    app.register_blueprint(hik_bp, url_prefix='/api/hik')
 
     @app.route('/')
     def root():

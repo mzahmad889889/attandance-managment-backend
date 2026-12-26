@@ -43,3 +43,10 @@ def today():
 def now_time():
     """Local wall-clock time in APP_TIMEZONE."""
     return now().time()
+
+
+def to_local(moment):
+    """A datetime from outside as naive plant time. Without an offset it is taken as local."""
+    if moment.tzinfo is None:
+        return moment
+    return moment.astimezone(_TZ).replace(tzinfo=None)

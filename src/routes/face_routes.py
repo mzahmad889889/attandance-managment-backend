@@ -6,7 +6,8 @@ from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required
 from src.extention import db
 from src.models.worker_model import Worker
-from src.models.attendance_model import AttendanceRecord, day_total_hours, current_open_session
+from src.models.attendance_model import day_total_hours
+from src.scan_service import SCAN_COOLDOWN_MINUTES, apply_scan, lock_worker
 import os, base64, json, threading
 import numpy as np
 from datetime import date, datetime
@@ -241,10 +242,6 @@ def register_face():
     }), 200
 
 
-# A worker who stays in front of the camera, or turns back at the door, would otherwise be
-# checked out seconds after checking in. Scans this soon after the worker's last check-in
-# or check-out are answered but change nothing.
-SCAN_COOLDOWN_MINUTES = float(os.environ.get('SCAN_COOLDOWN_MINUTES', '10'))
 MATCH_THRESHOLD = float(os.environ.get('FACE_MATCH_THRESHOLD', '0.65'))
 
 
@@ -354,80 +351,40 @@ def recognize():
             'message': 'No matching face found'
         }), 200
 
-    # Lock the worker row so two scans arriving together cannot both check the worker in.
-    # End the current transaction first: MySQL would otherwise keep showing the attendance
-    # rows as they were before we waited for the lock, and miss the other scan's check-in.
-    worker_id = best_worker.id
-    db.session.rollback()
-    worker = Worker.query.filter_by(id=worker_id).with_for_update().first()
+    worker = lock_worker(best_worker.id)
     if not worker:
         db.session.rollback()
         return jsonify({'match': False, 'message': 'No matching face found'}), 200
     now = app_now()
-    open_record = current_open_session(worker.id, now, expire=(mode != 'checkout'))
-
-    action = mode if mode != 'auto' else ('checkout' if open_record else 'checkin')
     base = {'match': True, 'confidence': round(best_score, 4), 'worker': _public_worker(worker)}
+    scan = apply_scan(worker, now, mode, save_photo=lambda: _save_snapshot(worker, img_np))
 
-    if action == 'checkin' and open_record:
+    if scan.action == 'already_in':
         db.session.rollback()
         return jsonify({**base, 'action': 'none', 'already_checked_in': True,
-                        'record': _public_record(open_record)}), 200
-    if action == 'checkout' and not open_record:
+                        'record': _public_record(scan.record)}), 200
+    if scan.action == 'not_in':
         db.session.rollback()
         return jsonify({**base, 'action': 'none', 'not_checked_in': True}), 200
-
-    # Double-scan guard: the worker's most recent check-in or check-out.
-    if open_record:
-        last_action, last_at = 'checkin', open_record.checkin_at()
-    else:
-        last_closed = (AttendanceRecord.query
-                       .filter(AttendanceRecord.worker_id == worker.id,
-                               AttendanceRecord.checkout_time.isnot(None))
-                       .order_by(AttendanceRecord.id.desc()).first())
-        last_action, last_at = ('checkout', last_closed.checkout_at()) if last_closed else (None, None)
-
-    if last_at is not None:
-        elapsed = (now - last_at).total_seconds()
-        if 0 <= elapsed < SCAN_COOLDOWN_MINUTES * 60:
-            db.session.rollback()
-            return jsonify({
-                **base,
-                'action': 'ignored',
-                'ignored': True,
-                'last_action': last_action,
-                'last_time': last_at.strftime('%H:%M'),
-                'wait_minutes': max(1, int(-(-(SCAN_COOLDOWN_MINUTES * 60 - elapsed) // 60))),
-            }), 200
-
-    snapshot_path = _save_snapshot(worker, img_np)
-
-    if action == 'checkin':
-        record = AttendanceRecord(
-            worker_id=worker.id,
-            date=now.date(),
-            shift_type=None,
-            checkin_time=now.time().replace(microsecond=0),
-            checkin_photo=snapshot_path,
-            live_status='IN',
-            status='Present',
-        )
-        db.session.add(record)
-    else:
-        record = open_record
-        record.checkout_time = now.time().replace(microsecond=0)
-        record.checkout_date = now.date()
-        record.checkout_photo = snapshot_path
-        record.live_status = 'OUT'
-        record.calculate_hours()
+    if scan.action == 'ignored':
+        elapsed = (now - scan.last_at).total_seconds()
+        db.session.rollback()
+        return jsonify({
+            **base,
+            'action': 'ignored',
+            'ignored': True,
+            'last_action': scan.last_action,
+            'last_time': scan.last_at.strftime('%H:%M'),
+            'wait_minutes': max(1, int(-(-(SCAN_COOLDOWN_MINUTES * 60 - elapsed) // 60))),
+        }), 200
 
     db.session.commit()
     return jsonify({
         **base,
-        'action': action,
-        'mode': action,
-        'record': _public_record(record),
-        'day_total_hours': day_total_hours(worker.id, record.date),
+        'action': scan.action,
+        'mode': scan.action,
+        'record': _public_record(scan.record),
+        'day_total_hours': day_total_hours(worker.id, scan.record.date),
     }), 200
 
 
