@@ -1,6 +1,8 @@
 from flask import Blueprint, request, jsonify, send_file
 from flask_jwt_extended import jwt_required
-from src.models.attendance_model import AttendanceRecord, daily_totals, sum_hours, format_hours
+from src.models.attendance_model import (
+    AttendanceRecord, MISSED_CHECKOUT_HOURS, daily_totals, sum_hours, format_hours
+)
 from src.models.worker_model import Worker
 from src.models.plant_model import Plant
 from src.models.contractor_model import Contractor
@@ -10,6 +12,79 @@ import io, os
 from src.apptime import now as app_now, today as app_today
 
 report_bp = Blueprint('reports', __name__)
+
+# Normal time for a month: 26 days x 8 hours. Anything above it is overtime.
+MONTHLY_STANDARD_MINUTES = 26 * 8 * 60
+
+
+def _monthly_overtime(total_minutes):
+    """(minutes above the standard, overtime hours). 30 minutes or less is not counted;
+    more than that is rounded up to the next whole hour."""
+    excess_minutes = max(0, total_minutes - MONTHLY_STANDARD_MINUTES)
+    overtime_hours = (excess_minutes + 59) // 60 if excess_minutes > 30 else 0
+    return excess_minutes, overtime_hours
+
+
+def _session_minutes(record, now):
+    """Worked minutes of one session. A forgotten check-out counts as nothing until an
+    admin sets the time, so it cannot build up false overtime."""
+    start = record.checkin_at()
+    if not start:
+        return 0
+    if not record.checkout_time and (now - start).total_seconds() > MISSED_CHECKOUT_HOURS * 3600:
+        return 0
+    record.calculate_hours(now)
+    return round((record.total_hours or 0) * 60)
+
+
+def _monthly_audit_rows(date_from, date_to, plant_id=None, contractor_id=None, shift=None):
+    """One row per active worker. A session counts for the day it started, so one that
+    crosses midnight at the end of a month is never counted in both months."""
+    workers_query = Worker.query.filter_by(is_active=True)
+    if plant_id:
+        workers_query = workers_query.filter(Worker.plant_id == plant_id)
+    if contractor_id:
+        workers_query = workers_query.filter(Worker.contractor_id == contractor_id)
+    workers = workers_query.order_by(Worker.contractor_id, Worker.name).all()
+    if not workers:
+        return []
+
+    records_query = AttendanceRecord.query.filter(
+        AttendanceRecord.worker_id.in_([w.id for w in workers]),
+        AttendanceRecord.date >= date_from,
+        AttendanceRecord.date <= date_to,
+    )
+    if shift:
+        records_query = records_query.filter(AttendanceRecord.shift_type == shift)
+
+    now = app_now()
+    totals = {}
+    # Hours are only worked out for the report; nothing here may be saved.
+    with db.session.no_autoflush:
+        for record in records_query.all():
+            if not record.checkin_time:
+                continue
+            t = totals.setdefault(record.worker_id, {'days': set(), 'minutes': 0})
+            t['days'].add(record.date)
+            t['minutes'] += _session_minutes(record, now)
+
+        rows = []
+        for worker in workers:
+            t = totals.get(worker.id, {'days': (), 'minutes': 0})
+            excess_minutes, overtime_hours = _monthly_overtime(t['minutes'])
+            rows.append({
+                'worker_id': worker.id,
+                'worker_code': worker.worker_code,
+                'worker_name': worker.name,
+                'plant_name': worker.plant.name if worker.plant else '',
+                'contractor_name': worker.contractor.name if worker.contractor else '',
+                'days_worked': len(t['days']),
+                'total_worked_hours': round(t['minutes'] / 60, 2),
+                'normal_hours': round(min(t['minutes'], MONTHLY_STANDARD_MINUTES) / 60, 2),
+                'overtime_hours': overtime_hours,
+                'overtime_excess_minutes': excess_minutes,
+            })
+    return rows
 
 
 @report_bp.route('/export-excel', methods=['GET'])
@@ -116,10 +191,25 @@ def export_excel():
         'Total Time': format_hours(a['hours']),
     } for a in sorted(worker_totals.values(), key=lambda a: (a['worker'].name if a['worker'] else ''))]
 
+    audit_columns = {
+        'contractor_name': 'Contractor',
+        'worker_code': 'Worker Code',
+        'worker_name': 'Worker Name',
+        'plant_name': 'Plant',
+        'days_worked': 'Days Worked',
+        'total_worked_hours': 'Total Worked Hours',
+        'normal_hours': 'Normal Hours (208-hour limit)',
+        'overtime_hours': 'Overtime Hours (rounded)',
+        'overtime_excess_minutes': 'Overtime Minutes Above 208 Hours',
+    }
+    audit_rows = _monthly_audit_rows(
+        date_from, date_to, plant_id=plant_id, contractor_id=contractor_id, shift=shift)
+
     sheets = [
         ('Daily Totals', pd.DataFrame(day_rows, columns=['Date', 'Worker Code', 'Name', 'Plant', 'Sessions', 'Total Hours', 'Total Time'])),
         ('Worker Totals', pd.DataFrame(worker_rows, columns=['Worker Code', 'Name', 'Plant', 'Days Worked', 'Total Hours', 'Total Time'])),
         ('Sessions', pd.DataFrame(rows, columns=['Entry #', 'Worker Code', 'Name', 'Plant', 'Contractor', 'Check In Date', 'Check In Time', 'Check Out Date', 'Check Out Time', 'Working Hours', 'Working Time', 'Status'])),
+        ('Contractor Monthly', pd.DataFrame(audit_rows, columns=list(audit_columns)).rename(columns=audit_columns)),
     ]
 
     buf = io.BytesIO()
@@ -129,12 +219,12 @@ def export_excel():
         for sheet_name, df in sheets:
             df.to_excel(writer, sheet_name=sheet_name, index=False)
             ws = writer.sheets[sheet_name]
-            for col_idx in range(1, len(df.columns) + 1):
+            for col_idx, col_name in enumerate(df.columns, 1):
                 cell = ws.cell(row=1, column=col_idx)
                 cell.fill = header_fill
                 cell.font = header_font
                 cell.alignment = Alignment(horizontal='center')
-                ws.column_dimensions[get_column_letter(col_idx)].width = 16
+                ws.column_dimensions[get_column_letter(col_idx)].width = max(16, min(34, len(col_name) + 3))
 
     buf.seek(0)
     filename = f'attendance_{date_from}_{date_to}.xlsx'
@@ -144,6 +234,35 @@ def export_excel():
         as_attachment=True,
         download_name=filename
     )
+
+
+@report_bp.route('/contractor-monthly', methods=['GET'])
+@jwt_required()
+def contractor_monthly():
+    """Monthly audit: one row per active worker for the selected date range."""
+    today = app_today()
+    date_from_str = request.args.get('date_from')
+    date_to_str = request.args.get('date_to')
+    try:
+        date_from = date.fromisoformat(date_from_str) if date_from_str else date(today.year, today.month, 1)
+        date_to = date.fromisoformat(date_to_str) if date_to_str else today
+    except ValueError:
+        return jsonify({'error': 'Dates must use YYYY-MM-DD format.'}), 400
+    if date_from > date_to:
+        return jsonify({'error': 'From date cannot be later than To date.'}), 400
+
+    return jsonify({
+        'date_from': date_from.isoformat(),
+        'date_to': date_to.isoformat(),
+        'standard_hours': MONTHLY_STANDARD_MINUTES // 60,
+        'workers': _monthly_audit_rows(
+            date_from,
+            date_to,
+            plant_id=request.args.get('plant_id', type=int),
+            contractor_id=request.args.get('contractor_id', type=int),
+            shift=request.args.get('shift'),
+        ),
+    }), 200
 
 
 @report_bp.route('/summary', methods=['GET'])
